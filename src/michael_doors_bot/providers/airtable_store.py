@@ -345,6 +345,50 @@ async def list_record_fields(table_id: Optional[str] = None) -> list:
         return []
 
 
+async def fetch_all_records(table_id: Optional[str] = None, max_pages: int = 50) -> list:
+    """Return ALL records in the table (paginated), each as Airtable's raw
+    {"id", "createdTime", "fields": {...}} dict. For the statistics report.
+
+    Non-raising: on any error returns whatever was collected so far (possibly
+    empty). Caps at max_pages × 100 records so a huge table can't stall the page.
+    """
+    if not enabled():
+        return []
+    out: list = []
+    offset: Optional[str] = None
+    try:
+        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            for _ in range(max_pages):
+                params = {"pageSize": "100"}
+                if offset:
+                    params["offset"] = offset
+                r = await client.get(_table_url(table_id), headers=_headers(), params=params)
+                if r.status_code // 100 != 2:
+                    logger.warning(
+                        "[AIRTABLE] fetch_all_records non-2xx | status=%d | body=%s",
+                        r.status_code, r.text[:300],
+                    )
+                    break
+                data = r.json()
+                out.extend(data.get("records", []))
+                offset = data.get("offset")
+                if not offset:
+                    break
+    except Exception as exc:
+        logger.warning("[AIRTABLE] fetch_all_records failed: %s", exc)
+    return out
+
+
+def read_field(fields: dict, key: str):
+    """Read an internal-key value out of a record's `fields`, trying every accepted
+    column-name spelling variant (mirror of the alias-retry used when writing).
+    Returns None when no variant is present."""
+    for col in _alias_list(key):
+        if col in fields:
+            return fields[col]
+    return None
+
+
 async def selftest_create(values: dict, table_id: Optional[str] = None) -> dict:
     """Diagnostic create used by /test-airtable. Returns detailed status (including
     any self-healed/dropped column names) without exposing the token."""
