@@ -3692,6 +3692,235 @@ async def form_test(token: str = Query(default=""), admin: str = Query(default="
     return JSONResponse(result, status_code=status)
 
 
+async def _compute_lead_stats(is_test: bool = False) -> dict:
+    """Aggregate the whole Airtable table into report statistics. Non-raising —
+    returns {"ok": False, ...} when Airtable is unreachable/unconfigured."""
+    if not airtable_store.enabled():
+        return {"ok": False, "error": "airtable not configured", "total": 0}
+
+    table_id = airtable_store.test_table_id() if is_test else None
+    records = await airtable_store.fetch_all_records(table_id)
+
+    total = len(records)
+    completed = collecting = other_status = with_phone = 0
+    by_status: dict = {}
+    by_service: dict = {}
+    by_city: dict = {}
+    by_month: dict = {}
+
+    for rec in records:
+        f = rec.get("fields") or {}
+
+        status = airtable_store.read_field(f, "status") or "—"
+        by_status[status] = by_status.get(status, 0) + 1
+        if status == airtable_store.STATUS_WAITING:
+            completed += 1
+        elif status == airtable_store.STATUS_COLLECTING:
+            collecting += 1
+        else:
+            other_status += 1
+
+        service = airtable_store.read_field(f, "service")
+        svc_values = service if isinstance(service, list) else ([service] if service else [])
+        for s in svc_values:
+            s = str(s).strip()
+            if s:
+                by_service[s] = by_service.get(s, 0) + 1
+
+        city = airtable_store.read_field(f, "city")
+        if city:
+            city = str(city).strip()
+            if city:
+                by_city[city] = by_city.get(city, 0) + 1
+
+        if airtable_store.read_field(f, "phone"):
+            with_phone += 1
+
+        # createdTime is Airtable's own reliable UTC timestamp (always present).
+        created = rec.get("createdTime") or ""
+        if len(created) >= 7:
+            by_month[created[:7]] = by_month.get(created[:7], 0) + 1
+
+    completion_rate = round(100.0 * completed / total, 1) if total else 0.0
+
+    return {
+        "ok": True,
+        "source": "airtable",
+        "is_test": is_test,
+        "generated_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "total": total,
+        "completed": completed,          # ענו לבוט → הועברו לנציג
+        "collecting": collecting,        # נפתחו, טרם ענו
+        "other_status": other_status,
+        "completion_rate": completion_rate,
+        "with_phone": with_phone,
+        "by_status": dict(sorted(by_status.items(), key=lambda kv: kv[1], reverse=True)),
+        "by_service": dict(sorted(by_service.items(), key=lambda kv: kv[1], reverse=True)),
+        "by_city": dict(sorted(by_city.items(), key=lambda kv: kv[1], reverse=True)),
+        "by_month": dict(sorted(by_month.items())),
+    }
+
+
+@app.get("/stats", response_class=JSONResponse)
+async def stats(test: str = "false", admin: str = Query(default="")):
+    """Machine-readable activity statistics, aggregated from the Airtable table."""
+    if (denied := _check_admin(admin)):
+        return denied
+    return await _compute_lead_stats(is_test=test.lower() == "true")
+
+
+_REPORT_MONTHS_HE = {
+    "01": "ינואר", "02": "פברואר", "03": "מרץ", "04": "אפריל",
+    "05": "מאי", "06": "יוני", "07": "יולי", "08": "אוגוסט",
+    "09": "ספטמבר", "10": "אוקטובר", "11": "נובמבר", "12": "דצמבר",
+}
+
+
+def _report_bars(counts: dict, *, limit: int = 12, month: bool = False) -> str:
+    """Render a dict of label→count as accessible horizontal CSS bars."""
+    if not counts:
+        return '<p class="empty">אין נתונים בקטגוריה זו עדיין.</p>'
+    items = list(counts.items())[:limit]
+    peak = max(c for _, c in items) or 1
+    total = sum(counts.values()) or 1
+    html = ['<div class="bars">']
+    for label, count in items:
+        if month and len(label) == 7:
+            y, m = label.split("-")
+            label = f"{_REPORT_MONTHS_HE.get(m, m)} {y}"
+        pct_total = round(100.0 * count / total)
+        width = max(4, round(100.0 * count / peak))
+        safe = str(label).replace("<", "&lt;")
+        html.append(
+            '<div class="bar-row">'
+            f'<span class="bar-label">{safe}</span>'
+            '<span class="bar-track">'
+            f'<span class="bar-fill" style="width:{width}%"></span></span>'
+            f'<span class="bar-val">{count} · {pct_total}%</span>'
+            "</div>"
+        )
+    html.append("</div>")
+    return "".join(html)
+
+
+@app.get("/report", response_class=HTMLResponse)
+async def report(test: str = "false", admin: str = Query(default="")):
+    """Branded, right-to-left statistics report of the bot's activity, computed
+    live from the Airtable leads table. Designed in the TIPOGRAPH brand colors."""
+    if (denied := _check_admin(admin)):
+        return denied
+
+    is_test = test.lower() == "true"
+    s = await _compute_lead_stats(is_test=is_test)
+    gen_il = _il_date_display(s.get("generated_at", "")) if s.get("ok") else ""
+
+    if not s.get("ok"):
+        body = (
+            '<div class="notice">⚠️ לא ניתן לטעון נתונים מ-Airtable כרגע '
+            f'({s.get("error", "שגיאה")}). ודאו שה-Airtable מחובר ונסו שוב.</div>'
+        )
+    else:
+        body = (
+            '<section class="kpis">'
+            f'<div class="kpi"><span class="kpi-num">{s["total"]}</span><span class="kpi-cap">סה"כ פניות</span></div>'
+            f'<div class="kpi accent"><span class="kpi-num">{s["completion_rate"]}%</span><span class="kpi-cap">השלימו דרך הבוט</span></div>'
+            f'<div class="kpi"><span class="kpi-num">{s["completed"]}</span><span class="kpi-cap">הועברו לנציג</span></div>'
+            f'<div class="kpi"><span class="kpi-num">{s["collecting"]}</span><span class="kpi-cap">נפתחו · טרם ענו</span></div>'
+            "</section>"
+            '<section class="block"><h2>לפי סוג דלת / שירות</h2>' + _report_bars(s["by_service"]) + "</section>"
+            '<section class="block"><h2>לפי עיר</h2>' + _report_bars(s["by_city"]) + "</section>"
+            '<section class="block"><h2>פניות לאורך זמן</h2>' + _report_bars(s["by_month"], month=True) + "</section>"
+            '<section class="block"><h2>לפי סטטוס</h2>' + _report_bars(s["by_status"]) + "</section>"
+        )
+
+    mode_links = (
+        '<a href="/report?test=false">פרודקשן</a> · '
+        '<a href="/report?test=true">טסט</a> · '
+        '<a href="/stats">JSON</a>'
+    )
+    test_tag = ' <span class="test-tag">מצב טסט</span>' if is_test else ""
+
+    page = _REPORT_TEMPLATE
+    page = page.replace("__GEN__", gen_il or "—")
+    page = page.replace("__MODE_LINKS__", mode_links)
+    page = page.replace("__TEST_TAG__", test_tag)
+    page = page.replace("__BODY__", body)
+    return page
+
+
+_REPORT_TEMPLATE = """<!DOCTYPE html>
+<html dir="rtl" lang="he">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>דוח פעילות · דלתות מיכאל</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700;800&display=swap" rel="stylesheet">
+<style>
+  :root{ --pink:#e6007e; --ink:#1b1a1c; --muted:#6b6a6e; --line:#ececee;
+         --soft:#fdf0f7; --bg:#f4f4f6; --card:#ffffff; }
+  *{ box-sizing:border-box; }
+  body{ margin:0; background:var(--bg); color:var(--ink);
+        font-family:'Heebo',Arial,sans-serif; line-height:1.6; padding:24px 16px; }
+  .sheet{ max-width:860px; margin:0 auto; background:var(--card);
+          border-radius:18px; overflow:hidden; box-shadow:0 8px 30px rgba(27,26,28,.10); }
+  .topbar{ height:8px; background:linear-gradient(90deg,var(--pink),#ff5bb0); }
+  header{ padding:26px 30px 18px; border-bottom:1px solid var(--line); }
+  header h1{ margin:0; font-size:26px; font-weight:800; letter-spacing:-.5px; }
+  header .sub{ color:var(--muted); font-size:14px; margin-top:4px; }
+  .brand{ color:var(--pink); font-weight:800; }
+  .test-tag{ background:var(--soft); color:var(--pink); font-size:12px; font-weight:700;
+             padding:2px 10px; border-radius:20px; vertical-align:middle; }
+  main{ padding:24px 30px 30px; }
+  .kpis{ display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-bottom:10px; }
+  .kpi{ background:#fafafb; border:1px solid var(--line); border-radius:14px;
+        padding:16px 12px; text-align:center; }
+  .kpi.accent{ background:var(--soft); border-color:#f7cfe6; }
+  .kpi-num{ display:block; font-size:30px; font-weight:800; line-height:1.1; }
+  .kpi.accent .kpi-num{ color:var(--pink); }
+  .kpi-cap{ display:block; color:var(--muted); font-size:12.5px; margin-top:6px; }
+  .block{ margin-top:26px; }
+  .block h2{ font-size:16px; font-weight:700; margin:0 0 12px;
+             padding-right:12px; border-right:4px solid var(--pink); }
+  .bars{ display:flex; flex-direction:column; gap:9px; }
+  .bar-row{ display:grid; grid-template-columns:150px 1fr auto; align-items:center; gap:12px; }
+  .bar-label{ font-size:13.5px; font-weight:500; white-space:nowrap; overflow:hidden;
+              text-overflow:ellipsis; }
+  .bar-track{ background:#f0eef1; border-radius:8px; height:20px; overflow:hidden; }
+  .bar-fill{ display:block; height:100%; border-radius:8px;
+             background:linear-gradient(90deg,var(--pink),#ff6bb5); }
+  .bar-val{ font-size:12.5px; color:var(--muted); font-weight:600; white-space:nowrap; }
+  .empty{ color:var(--muted); font-size:13.5px; }
+  .notice{ background:var(--soft); border:1px solid #f7cfe6; border-radius:12px;
+           padding:16px; font-size:14px; }
+  footer{ padding:16px 30px 22px; border-top:1px solid var(--line);
+          color:var(--muted); font-size:12px; display:flex; justify-content:space-between;
+          flex-wrap:wrap; gap:8px; }
+  footer a{ color:var(--pink); text-decoration:none; }
+  @media (max-width:620px){
+    .kpis{ grid-template-columns:repeat(2,1fr); }
+    .bar-row{ grid-template-columns:96px 1fr auto; gap:8px; }
+    header,main,footer{ padding-left:18px; padding-right:18px; }
+  }
+</style>
+</head>
+<body>
+  <div class="sheet">
+    <div class="topbar"></div>
+    <header>
+      <h1>דוח פעילות הבוט · דלתות מיכאל__TEST_TAG__</h1>
+      <div class="sub">נכון ל-__GEN__ · הופק אוטומטית ממאגר הלידים</div>
+    </header>
+    <main>__BODY__</main>
+    <footer>
+      <span>מערכת אוטומציה · <span class="brand">TIPOGRAPH</span></span>
+      <span>__MODE_LINKS__</span>
+    </footer>
+  </div>
+</body>
+</html>"""
+
+
 @app.get("/diag", response_class=JSONResponse)
 async def diag(admin: str = Query(default="")):
     """Lightweight diagnostics endpoint — runtime state, error counts, recent errors."""
