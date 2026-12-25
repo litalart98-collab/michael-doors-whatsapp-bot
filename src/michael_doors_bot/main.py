@@ -3692,72 +3692,191 @@ async def form_test(token: str = Query(default=""), admin: str = Query(default="
     return JSONResponse(result, status_code=status)
 
 
+# ── Outcome classification (status → sales-funnel bucket) ─────────────────────
+# Michael's team uses the Airtable "סטטוס" column as a full CRM pipeline, so the
+# raw status has many values. We fold them into a few business-meaningful buckets.
+# Rules are ordered: the FIRST bucket whose keyword appears in the status wins
+# (so "נסגר ללא מענה" is lost, not deal). Unmatched statuses → "other".
+_OUTCOME_ORDER = ["deal", "advanced", "waiting", "collecting", "lost", "other"]
+_OUTCOME_LABEL = {
+    "deal":       "עסקה שיצאה לפועל",
+    "advanced":   "בתהליך מתקדם",
+    "waiting":    "ממתין לנציג",
+    "collecting": "טרם ענו · איסוף",
+    "lost":       "לא יצאה לפועל",
+    "other":      "אחר / שירות",
+}
+# (background, text) colour per bucket — green=won, blue=in progress, pink=live,
+# amber=not answered yet, red=lost, grey=other.
+_OUTCOME_COLOR = {
+    "deal":       ("#e7f6ec", "#1a7f45"),
+    "advanced":   ("#eef0ff", "#4a46c6"),
+    "waiting":    ("#fdf0f7", "#e6007e"),
+    "collecting": ("#fff6e8", "#b9730a"),
+    "lost":       ("#f4eaea", "#b03a3a"),
+    "other":      ("#f3f3f4", "#6b6a6e"),
+}
+_OUTCOME_RULES = [
+    ("lost",       ["לא יצא", "לא רלוונט", "בוטל", "ביטול", "סירב", "ללא מענה",
+                    "לא ענה", "אבוד", "לא מתאים", "לא מעוניין", "דחה", "נסגר ללא"]),
+    ("deal",       ["עסקה", "ביצור", "בוצע", "שולם", "הזמנה", "בהצלחה", "זכי"]),
+    ("advanced",   ["הצעת מחיר", "מדיד", "ייעוץ", "קטלוג", "פגיש", 'מו"מ',
+                    "משא ומתן", "תואמה", "תיאום"]),
+    ("waiting",    ["ממתין", "נציג"]),
+    ("collecting", ["איסוף", "ליד חדש", "חדש"]),
+]
+
+
+def _lead_outcome(status: str) -> str:
+    """Fold a raw Airtable status into one of the funnel buckets above."""
+    s = (status or "").strip()
+    if not s or s == "—":
+        return "other"
+    for bucket, kws in _OUTCOME_RULES:
+        if any(kw in s for kw in kws):
+            return bucket
+    return "other"
+
+
+# Rows that are obviously internal test/demo data — excluded from the real numbers
+# (the production table accumulated some test leads during development).
+_TEST_CITY   = {"טסט", "בדיקה", "מיכאל", "ליטל", "test"}
+_TEST_NAME   = {"טסט", "בדיקה", "test"}
+_TEST_DIGITS = {"972524674204", "524674204", "972529330102", "529330102"}
+
+
+def _is_test_row(name: str, city: str, phone: str, status: str) -> bool:
+    c, n, st = (str(city or "").strip(), str(name or "").strip(), str(status or "").strip())
+    if c in _TEST_CITY or n in _TEST_NAME:
+        return True
+    for v in (c, n, st):
+        if "בדיק" in v or "טסט" in v or "test" in v.lower():
+            return True
+    d = re.sub(r"\D", "", str(phone or ""))
+    return bool(d) and d in _TEST_DIGITS
+
+
+def _mask_phone(raw: str) -> str:
+    """Partial phone for the detail table — keep only the last 4 digits."""
+    d = re.sub(r"\D", "", str(raw or ""))
+    if len(d) < 4:
+        return "—"
+    return "•••" + d[-4:]
+
+
 async def _compute_lead_stats(is_test: bool = False) -> dict:
     """Aggregate the whole Airtable table into report statistics. Non-raising —
-    returns {"ok": False, ...} when Airtable is unreachable/unconfigured."""
+    returns {"ok": False, ...} when Airtable is unreachable/unconfigured.
+
+    Obvious internal test rows are dropped from the real numbers, each status is
+    folded into a sales-funnel bucket, and an engagement rate (leads that replied
+    and moved past the opening stage) is computed alongside the deal count. A
+    per-lead `rows` list powers the detail table (dropped from the /stats JSON)."""
     if not airtable_store.enabled():
         return {"ok": False, "error": "airtable not configured", "total": 0}
 
     table_id = airtable_store.test_table_id() if is_test else None
     records = await airtable_store.fetch_all_records(table_id)
 
-    total = len(records)
-    completed = collecting = other_status = with_phone = 0
+    test_rows = 0
     by_status: dict = {}
     by_service: dict = {}
     by_city: dict = {}
     by_month: dict = {}
+    by_outcome: dict = {k: 0 for k in _OUTCOME_ORDER}
+    rows: list = []
 
     for rec in records:
         f = rec.get("fields") or {}
-
-        status = airtable_store.read_field(f, "status") or "—"
-        by_status[status] = by_status.get(status, 0) + 1
-        if status == airtable_store.STATUS_WAITING:
-            completed += 1
-        elif status == airtable_store.STATUS_COLLECTING:
-            collecting += 1
-        else:
-            other_status += 1
-
+        name    = airtable_store.read_field(f, "full_name")
+        city    = airtable_store.read_field(f, "city")
+        phone   = airtable_store.read_field(f, "phone")
+        status  = airtable_store.read_field(f, "status") or "—"
+        topic   = airtable_store.read_field(f, "topic")
         service = airtable_store.read_field(f, "service")
+
+        # Drop obvious internal test/demo rows from the real numbers.
+        if not is_test and _is_test_row(name, city, phone, status):
+            test_rows += 1
+            continue
+
+        by_status[status] = by_status.get(status, 0) + 1
+        outcome = _lead_outcome(status)
+        by_outcome[outcome] += 1
+
+        # Door type / service is a Multiple-Select; ignore e-mail-shaped junk.
         svc_values = service if isinstance(service, list) else ([service] if service else [])
-        for s in svc_values:
-            s = str(s).strip()
-            if s:
-                by_service[s] = by_service.get(s, 0) + 1
+        svc_clean: list = []
+        for sv in svc_values:
+            sv = str(sv).strip()
+            if sv and "@" not in sv:
+                by_service[sv] = by_service.get(sv, 0) + 1
+                svc_clean.append(sv)
 
-        city = airtable_store.read_field(f, "city")
         if city:
-            city = str(city).strip()
-            if city:
-                by_city[city] = by_city.get(city, 0) + 1
+            city_s = str(city).strip()
+            if city_s:
+                by_city[city_s] = by_city.get(city_s, 0) + 1
 
-        if airtable_store.read_field(f, "phone"):
-            with_phone += 1
-
-        # createdTime is Airtable's own reliable UTC timestamp (always present).
-        created = rec.get("createdTime") or ""
+        created = rec.get("createdTime") or ""   # Airtable's reliable UTC timestamp
         if len(created) >= 7:
             by_month[created[:7]] = by_month.get(created[:7], 0) + 1
 
-    completion_rate = round(100.0 * completed / total, 1) if total else 0.0
+        rows.append({
+            "name":    (str(name).strip() if name else "") or "—",
+            "city":    (str(city).strip() if city else "") or "—",
+            "service": " / ".join(svc_clean) or "—",
+            "status":  str(status).strip() or "—",
+            "topic":   (str(topic).strip() if topic else "") or "—",
+            "phone":   _mask_phone(phone),
+            "outcome": outcome,
+            "created": created,
+            "date":    _il_date_display(created) if created else "",
+        })
+
+    total      = len(rows)
+    deal       = by_outcome["deal"]
+    advanced   = by_outcome["advanced"]
+    waiting    = by_outcome["waiting"]
+    collecting = by_outcome["collecting"]
+    lost       = by_outcome["lost"]
+    # Engagement = the lead actually replied and moved past the opening stage.
+    engaged         = deal + advanced + waiting + lost
+    engagement_rate = round(100.0 * engaged / total, 1) if total else 0.0
+    deal_rate       = round(100.0 * deal / total, 1) if total else 0.0
+
+    rows.sort(key=lambda r: r["created"], reverse=True)   # newest first
+
+    # Reporting period: earliest → latest lead (the whole automation history).
+    created_list = [r["created"] for r in rows if r["created"]]
+    period_start = min(created_list)[:10] if created_list else ""
+    period_end   = max(created_list)[:10] if created_list else ""
 
     return {
         "ok": True,
         "source": "airtable",
         "is_test": is_test,
         "generated_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "period_start": period_start,
+        "period_end": period_end,
         "total": total,
-        "completed": completed,          # ענו לבוט → הועברו לנציג
-        "collecting": collecting,        # נפתחו, טרם ענו
-        "other_status": other_status,
-        "completion_rate": completion_rate,
-        "with_phone": with_phone,
+        "test_rows_excluded": test_rows,
+        "engaged": engaged,
+        "engagement_rate": engagement_rate,
+        "deal": deal,
+        "deal_rate": deal_rate,
+        "advanced": advanced,
+        "waiting": waiting,
+        "collecting": collecting,
+        "lost": lost,
+        "completed": waiting,            # back-compat
+        "completion_rate": round(100.0 * waiting / total, 1) if total else 0.0,
+        "by_outcome": by_outcome,
         "by_status": dict(sorted(by_status.items(), key=lambda kv: kv[1], reverse=True)),
         "by_service": dict(sorted(by_service.items(), key=lambda kv: kv[1], reverse=True)),
         "by_city": dict(sorted(by_city.items(), key=lambda kv: kv[1], reverse=True)),
         "by_month": dict(sorted(by_month.items())),
+        "rows": rows,
     }
 
 
@@ -3766,7 +3885,9 @@ async def stats(test: str = "false", admin: str = Query(default="")):
     """Machine-readable activity statistics, aggregated from the Airtable table."""
     if (denied := _check_admin(admin)):
         return denied
-    return await _compute_lead_stats(is_test=test.lower() == "true")
+    data = await _compute_lead_stats(is_test=test.lower() == "true")
+    data.pop("rows", None)   # keep the JSON aggregate-only (no per-lead PII)
+    return data
 
 
 _REPORT_MONTHS_HE = {
@@ -3803,6 +3924,49 @@ def _report_bars(counts: dict, *, limit: int = 12, month: bool = False) -> str:
     return "".join(html)
 
 
+def _esc(t) -> str:
+    return str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _report_outcome_tiles(by_outcome: dict) -> str:
+    """Render the sales-funnel buckets as coloured count tiles."""
+    tiles = []
+    for b in _OUTCOME_ORDER:
+        bg, fg = _OUTCOME_COLOR[b]
+        tiles.append(
+            f'<div class="otile" style="background:{bg}">'
+            f'<span class="onum" style="color:{fg}">{by_outcome.get(b, 0)}</span>'
+            f'<span class="ocap">{_OUTCOME_LABEL[b]}</span></div>'
+        )
+    return '<div class="otiles">' + "".join(tiles) + "</div>"
+
+
+def _report_leads_table(rows: list) -> str:
+    """Per-lead detail table: name, city, door type, status, what happened, date."""
+    if not rows:
+        return '<p class="empty">אין פניות להצגה.</p>'
+    body = []
+    for r in rows:
+        bg, fg = _OUTCOME_COLOR.get(r["outcome"], _OUTCOME_COLOR["other"])
+        body.append(
+            "<tr>"
+            f'<td class="nm">{_esc(r["name"])}</td>'
+            f'<td>{_esc(r["city"])}</td>'
+            f'<td>{_esc(r["service"])}</td>'
+            f'<td><span class="st" style="background:{bg};color:{fg}">{_esc(r["status"])}</span></td>'
+            f'<td class="topic">{_esc(r["topic"])}</td>'
+            f'<td class="num">{_esc(r["phone"])}</td>'
+            f'<td class="dt">{_esc(r["date"])}</td>'
+            "</tr>"
+        )
+    return (
+        '<div class="table-wrap"><table class="leads"><thead><tr>'
+        "<th>שם</th><th>עיר</th><th>סוג דלת</th><th>סטטוס</th>"
+        "<th>מה קרה בפנייה</th><th>טלפון</th><th>תאריך</th>"
+        "</tr></thead><tbody>" + "".join(body) + "</tbody></table></div>"
+    )
+
+
 @app.get("/report", response_class=HTMLResponse)
 async def report(test: str = "false", admin: str = Query(default="")):
     """Branded, right-to-left statistics report of the bot's activity, computed
@@ -3814,23 +3978,43 @@ async def report(test: str = "false", admin: str = Query(default="")):
     s = await _compute_lead_stats(is_test=is_test)
     gen_il = _il_date_display(s.get("generated_at", "")) if s.get("ok") else ""
 
+    def _ymd_il(ymd: str) -> str:
+        try:
+            y, m, d = ymd.split("-")
+            return f"{d}/{m}/{y}"
+        except Exception:
+            return ymd
+    period = ""
+    if s.get("ok") and s.get("period_start"):
+        period = (
+            '<div class="period">התקופה: '
+            f'{_ymd_il(s["period_start"])} – היום '
+            f'({_ymd_il(s["period_end"])})</div>'
+        )
+
     if not s.get("ok"):
         body = (
             '<div class="notice">⚠️ לא ניתן לטעון נתונים מ-Airtable כרגע '
             f'({s.get("error", "שגיאה")}). ודאו שה-Airtable מחובר ונסו שוב.</div>'
         )
     else:
+        subnote = "מעורבות = פניות שהגיבו והתקדמו מעבר לשלב הפתיחה."
+        if s.get("test_rows_excluded"):
+            subnote += f' · {s["test_rows_excluded"]} שורות טסט/פנימיות הוחרגו מהמספרים.'
         body = (
             '<section class="kpis">'
             f'<div class="kpi"><span class="kpi-num">{s["total"]}</span><span class="kpi-cap">סה"כ פניות</span></div>'
-            f'<div class="kpi accent"><span class="kpi-num">{s["completion_rate"]}%</span><span class="kpi-cap">השלימו דרך הבוט</span></div>'
-            f'<div class="kpi"><span class="kpi-num">{s["completed"]}</span><span class="kpi-cap">הועברו לנציג</span></div>'
-            f'<div class="kpi"><span class="kpi-num">{s["collecting"]}</span><span class="kpi-cap">נפתחו · טרם ענו</span></div>'
+            f'<div class="kpi accent"><span class="kpi-num">{s["engagement_rate"]}%</span><span class="kpi-cap">מעורבות</span></div>'
+            f'<div class="kpi"><span class="kpi-num">{s["deal"]}</span><span class="kpi-cap">עסקאות שיצאו לפועל</span></div>'
+            f'<div class="kpi"><span class="kpi-num">{s["lost"]}</span><span class="kpi-cap">לא יצאו לפועל</span></div>'
             "</section>"
+            f'<p class="subnote">{subnote}</p>'
+            '<section class="block"><h2>תוצאות הפניות (לפי שלב)</h2>' + _report_outcome_tiles(s["by_outcome"]) + "</section>"
             '<section class="block"><h2>לפי סוג דלת / שירות</h2>' + _report_bars(s["by_service"]) + "</section>"
             '<section class="block"><h2>לפי עיר</h2>' + _report_bars(s["by_city"]) + "</section>"
             '<section class="block"><h2>פניות לאורך זמן</h2>' + _report_bars(s["by_month"], month=True) + "</section>"
-            '<section class="block"><h2>לפי סטטוס</h2>' + _report_bars(s["by_status"]) + "</section>"
+            '<section class="block"><h2>כל הסטטוסים (מפורט)</h2>' + _report_bars(s["by_status"], limit=30) + "</section>"
+            '<section class="block"><h2>פירוט פניות — מה קרה עם כל ליד</h2>' + _report_leads_table(s["rows"]) + "</section>"
         )
 
     mode_links = (
@@ -3842,6 +4026,7 @@ async def report(test: str = "false", admin: str = Query(default="")):
 
     page = _REPORT_TEMPLATE
     page = page.replace("__GEN__", gen_il or "—")
+    page = page.replace("__PERIOD__", period)
     page = page.replace("__MODE_LINKS__", mode_links)
     page = page.replace("__TEST_TAG__", test_tag)
     page = page.replace("__BODY__", body)
@@ -3867,6 +4052,7 @@ _REPORT_TEMPLATE = """<!DOCTYPE html>
   .topbar{ height:8px; background:linear-gradient(90deg,var(--pink),#ff5bb0); }
   header{ padding:26px 30px 18px; border-bottom:1px solid var(--line); }
   header h1{ margin:0; font-size:26px; font-weight:800; letter-spacing:-.5px; }
+  header .period{ color:var(--pink); font-size:13.5px; font-weight:700; margin-top:6px; }
   header .sub{ color:var(--muted); font-size:14px; margin-top:4px; }
   .brand{ color:var(--pink); font-weight:800; }
   .test-tag{ background:var(--soft); color:var(--pink); font-size:12px; font-weight:700;
@@ -3891,6 +4077,23 @@ _REPORT_TEMPLATE = """<!DOCTYPE html>
              background:linear-gradient(90deg,var(--pink),#ff6bb5); }
   .bar-val{ font-size:12.5px; color:var(--muted); font-weight:600; white-space:nowrap; }
   .empty{ color:var(--muted); font-size:13.5px; }
+  .subnote{ color:var(--muted); font-size:12.5px; margin:8px 2px 0; }
+  .otiles{ display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }
+  .otile{ border-radius:12px; padding:14px 10px; text-align:center; }
+  .onum{ display:block; font-size:24px; font-weight:800; line-height:1.1; }
+  .ocap{ display:block; font-size:12px; color:var(--ink); margin-top:4px; opacity:.82; }
+  .table-wrap{ overflow-x:auto; border:1px solid var(--line); border-radius:12px; }
+  table.leads{ border-collapse:collapse; width:100%; font-size:13px; min-width:640px; }
+  table.leads th{ background:#faf7f9; text-align:right; padding:9px 12px; font-weight:700;
+                  border-bottom:1px solid var(--line); white-space:nowrap; }
+  table.leads td{ padding:9px 12px; border-bottom:1px solid #f3f1f3; vertical-align:top; }
+  table.leads tr:last-child td{ border-bottom:none; }
+  table.leads .nm{ font-weight:600; white-space:nowrap; }
+  table.leads .topic{ max-width:280px; color:var(--muted); }
+  table.leads .num{ white-space:nowrap; color:var(--muted); direction:ltr; }
+  table.leads .dt{ white-space:nowrap; color:var(--muted); }
+  .st{ display:inline-block; padding:2px 8px; border-radius:20px; font-size:11.5px;
+       font-weight:700; white-space:nowrap; }
   .notice{ background:var(--soft); border:1px solid #f7cfe6; border-radius:12px;
            padding:16px; font-size:14px; }
   footer{ padding:16px 30px 22px; border-top:1px solid var(--line);
@@ -3899,6 +4102,7 @@ _REPORT_TEMPLATE = """<!DOCTYPE html>
   footer a{ color:var(--pink); text-decoration:none; }
   @media (max-width:620px){
     .kpis{ grid-template-columns:repeat(2,1fr); }
+    .otiles{ grid-template-columns:repeat(2,1fr); }
     .bar-row{ grid-template-columns:96px 1fr auto; gap:8px; }
     header,main,footer{ padding-left:18px; padding-right:18px; }
   }
@@ -3909,6 +4113,7 @@ _REPORT_TEMPLATE = """<!DOCTYPE html>
     <div class="topbar"></div>
     <header>
       <h1>דוח פעילות הבוט · דלתות מיכאל__TEST_TAG__</h1>
+      __PERIOD__
       <div class="sub">נכון ל-__GEN__ · הופק אוטומטית ממאגר הלידים</div>
     </header>
     <main>__BODY__</main>
