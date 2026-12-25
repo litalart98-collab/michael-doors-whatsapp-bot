@@ -3847,11 +3847,18 @@ async def _compute_lead_stats(is_test: bool = False) -> dict:
 
     rows.sort(key=lambda r: r["created"], reverse=True)   # newest first
 
+    # Reporting period: earliest → latest lead (the whole automation history).
+    created_list = [r["created"] for r in rows if r["created"]]
+    period_start = min(created_list)[:10] if created_list else ""
+    period_end   = max(created_list)[:10] if created_list else ""
+
     return {
         "ok": True,
         "source": "airtable",
         "is_test": is_test,
         "generated_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "period_start": period_start,
+        "period_end": period_end,
         "total": total,
         "test_rows_excluded": test_rows,
         "engaged": engaged,
@@ -3971,6 +3978,20 @@ async def report(test: str = "false", admin: str = Query(default="")):
     s = await _compute_lead_stats(is_test=is_test)
     gen_il = _il_date_display(s.get("generated_at", "")) if s.get("ok") else ""
 
+    def _ymd_il(ymd: str) -> str:
+        try:
+            y, m, d = ymd.split("-")
+            return f"{d}/{m}/{y}"
+        except Exception:
+            return ymd
+    period = ""
+    if s.get("ok") and s.get("period_start"):
+        period = (
+            '<div class="period">התקופה: '
+            f'{_ymd_il(s["period_start"])} – היום '
+            f'({_ymd_il(s["period_end"])})</div>'
+        )
+
     if not s.get("ok"):
         body = (
             '<div class="notice">⚠️ לא ניתן לטעון נתונים מ-Airtable כרגע '
@@ -4005,6 +4026,7 @@ async def report(test: str = "false", admin: str = Query(default="")):
 
     page = _REPORT_TEMPLATE
     page = page.replace("__GEN__", gen_il or "—")
+    page = page.replace("__PERIOD__", period)
     page = page.replace("__MODE_LINKS__", mode_links)
     page = page.replace("__TEST_TAG__", test_tag)
     page = page.replace("__BODY__", body)
@@ -4030,6 +4052,7 @@ _REPORT_TEMPLATE = """<!DOCTYPE html>
   .topbar{ height:8px; background:linear-gradient(90deg,var(--pink),#ff5bb0); }
   header{ padding:26px 30px 18px; border-bottom:1px solid var(--line); }
   header h1{ margin:0; font-size:26px; font-weight:800; letter-spacing:-.5px; }
+  header .period{ color:var(--pink); font-size:13.5px; font-weight:700; margin-top:6px; }
   header .sub{ color:var(--muted); font-size:14px; margin-top:4px; }
   .brand{ color:var(--pink); font-weight:800; }
   .test-tag{ background:var(--soft); color:var(--pink); font-size:12px; font-weight:700;
@@ -4090,6 +4113,7 @@ _REPORT_TEMPLATE = """<!DOCTYPE html>
     <div class="topbar"></div>
     <header>
       <h1>דוח פעילות הבוט · דלתות מיכאל__TEST_TAG__</h1>
+      __PERIOD__
       <div class="sub">נכון ל-__GEN__ · הופק אוטומטית ממאגר הלידים</div>
     </header>
     <main>__BODY__</main>
