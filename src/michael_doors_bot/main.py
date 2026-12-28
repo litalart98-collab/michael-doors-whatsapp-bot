@@ -1990,7 +1990,10 @@ async def _km_send_to_sheets(sender: str, lead: dict, is_test: bool) -> None:
         "full_name":               lead.get("full_name", "") or "",
         "city":                    lead.get("city", "") or "",
         "service_type":            service_field,
-        "datetime":                _il_date_display(lead.get("firstContact")),
+        # ISO-8601 with offset (e.g. 2026-10-05T11:00:00+03:00) — the format the
+        # Apps Script parses reliably. A DD/MM/YYYY string makes new Date() fail and
+        # fall back to epoch 0 (01/01/1970) for any day > 12.
+        "datetime":                _utc_iso_to_il(lead.get("firstContact") or datetime.utcnow().isoformat()),
         "preferred_contact_hours": "",
         "phone":                   _format_il_phone(lead.get("phone") or sender),
         "notes":                   "ליד יזום (טופס)" if lead.get("source") == "website_form"
@@ -3984,7 +3987,9 @@ async def _run_sheets_backfill(since: str, limit: int) -> None:
                 "full_name":               (str(name).strip() if name else ""),
                 "city":                    (str(city).strip() if city else ""),
                 "service_type":            service_field or (str(topic).strip() if topic else ""),
-                "datetime":                _il_date_display(created) if created else "",
+                # ISO-8601 with offset — reliably parsed by the Apps Script. A
+                # DD/MM/YYYY string makes new Date() fall back to 01/01/1970.
+                "datetime":                _utc_iso_to_il(created) if created else "",
                 "preferred_contact_hours": "",
                 "phone":                   _format_il_phone(str(phone or "")),
                 "notes":                   f"הועבר מ-Airtable · סטטוס: {status}".strip(),
@@ -4008,27 +4013,67 @@ async def _run_sheets_backfill(since: str, limit: int) -> None:
         logger.info("[BACKFILL:SHEETS] done | sent=%d failed=%d", st["sent"], st["failed"])
 
 
+async def _gap_leads_preview(since: str) -> list:
+    """The leads missing from the Sheet (Airtable, created on/after `since`, test
+    rows removed), each as a flat dict, sorted ascending by date. Powers both the
+    preview JSON and the exported table — the authoritative clean list."""
+    records = await airtable_store.fetch_all_records()
+    items: list = []
+    for rec in records:
+        f = rec.get("fields") or {}
+        name    = airtable_store.read_field(f, "full_name")
+        city    = airtable_store.read_field(f, "city")
+        phone   = airtable_store.read_field(f, "phone")
+        status  = airtable_store.read_field(f, "status") or ""
+        topic   = airtable_store.read_field(f, "topic")
+        service = airtable_store.read_field(f, "service")
+        created = rec.get("createdTime") or ""
+        if created[:10] < since:
+            continue
+        if _is_test_row(name, city, phone, status):
+            continue
+        svc_values = service if isinstance(service, list) else ([service] if service else [])
+        svc = " | ".join(str(v).strip() for v in svc_values if v and "@" not in str(v))
+        items.append({
+            "created":   created,
+            "date":      _il_date_display(created) if created else "",
+            "full_name": (str(name).strip() if name else ""),
+            "city":      (str(city).strip() if city else ""),
+            "phone":     _format_il_phone(str(phone or "")),
+            "service":   svc or (str(topic).strip() if topic else ""),
+            "status":    str(status).strip(),
+            "summary":   (str(topic).strip() if topic else ""),
+        })
+    items.sort(key=lambda x: x["created"])   # ascending by date
+    return items
+
+
 @app.get("/backfill-sheets-from-airtable", response_class=JSONResponse)
 async def backfill_sheets_from_airtable(
     admin: str = Query(default=""),
     since: str = Query(default="2026-10-01"),
     limit: int = Query(default=1000),
     status: str = Query(default="false"),
+    preview: str = Query(default="false"),
 ):
     """ONE-TIME backfill of Airtable leads (created on/after `since`) into Google
     Sheets, to fill the gap left when the keymessage engine began writing to
     Airtable only. Launches a background job and returns immediately.
-      Start:  /backfill-sheets-from-airtable?admin=<secret>&since=2026-10-01
-      Status: /backfill-sheets-from-airtable?admin=<secret>&status=true
+      Preview: /backfill-sheets-from-airtable?admin=<secret>&preview=true  (no send)
+      Start:   /backfill-sheets-from-airtable?admin=<secret>&since=2026-10-01
+      Status:  /backfill-sheets-from-airtable?admin=<secret>&status=true
     Run ONCE per date window — re-running duplicates rows in the Sheet."""
     if (denied := _check_admin(admin)):
         return denied
     if status.lower() == "true":
         return _sheets_backfill
-    if not config.GOOGLE_SHEETS_WEBHOOK_URL:
-        return JSONResponse({"ok": False, "error": "GOOGLE_SHEETS_WEBHOOK_URL not set"}, status_code=400)
     if not airtable_store.enabled():
         return JSONResponse({"ok": False, "error": "airtable not configured"}, status_code=400)
+    if preview.lower() == "true":
+        items = await _gap_leads_preview(since)
+        return {"ok": True, "preview": True, "since": since, "count": len(items), "items": items}
+    if not config.GOOGLE_SHEETS_WEBHOOK_URL:
+        return JSONResponse({"ok": False, "error": "GOOGLE_SHEETS_WEBHOOK_URL not set"}, status_code=400)
     if _sheets_backfill.get("running"):
         return {"ok": True, "already_running": True, **_sheets_backfill}
     asyncio.create_task(_run_sheets_backfill(since, limit))
