@@ -1968,6 +1968,49 @@ async def _km_airtable_sync(sender: str, lead: dict, action: str, is_test: bool)
         logger.warning("[KEYMSG:AIRTABLE] sync failed (non-fatal) | sender=%s | %s", sender, exc)
 
 
+async def _km_send_to_sheets(sender: str, lead: dict, is_test: bool) -> None:
+    """Google Sheets write for the key-message flow — one row per lead, on the
+    completion turn (after the customer replies). The legacy engine writes to
+    Sheets via _maybe_send_to_sheets, which the keymessage path never reaches;
+    this is the equivalent hook for the new engine. Never raises; failures are
+    queued for retry just like the legacy path."""
+    if not config.GOOGLE_SHEETS_WEBHOOK_URL:
+        return
+    if lead.get("sheets_sent"):
+        return
+
+    reply = lead.get("lead_reply") or ""
+    door_type = flow_machine.inquiry_type_label(reply)
+    if door_type and reply and door_type not in reply:
+        service_field = f"{door_type} | {reply}"
+    else:
+        service_field = reply or door_type
+
+    row = {
+        "full_name":               lead.get("full_name", "") or "",
+        "city":                    lead.get("city", "") or "",
+        "service_type":            service_field,
+        "datetime":                _il_date_display(lead.get("firstContact")),
+        "preferred_contact_hours": "",
+        "phone":                   _format_il_phone(lead.get("phone") or sender),
+        "notes":                   "ליד יזום (טופס)" if lead.get("source") == "website_form"
+                                   else "פנייה נכנסת (וואטסאפ)",
+        "conversation_summary":    reply,
+    }
+    try:
+        await append_lead(config.GOOGLE_SHEETS_WEBHOOK_URL, row)
+        lead["sheets_sent"] = True
+        leads = _load_leads(is_test)
+        if sender in leads:
+            leads[sender]["sheets_sent"] = True
+            _save_leads(leads, is_test)
+        logger.info("[KEYMSG:SHEETS] row appended | sender=%s | phone=%s", sender, row["phone"])
+    except Exception as exc:
+        _record_error("send_fail", sender, f"km-sheets: {exc}")
+        _queue_sheets_retry(row, is_test, sender, exc)
+        logger.warning("[KEYMSG:SHEETS] append failed — queued for retry | sender=%s | %s", sender, exc)
+
+
 def _has_prior_human_chat(history: list) -> bool:
     """True if Michael already conducted a manual conversation with this contact.
 
@@ -2087,6 +2130,9 @@ async def _key_message_turn(sender: str, text: str, is_media: bool = False) -> N
         km_action = result["intents"].get("airtable")
         if km_action:
             await _km_airtable_sync(sender, lead, km_action, is_test)
+            # Mirror the lead into Google Sheets once, on the completion turn.
+            if km_action == "complete":
+                await _km_send_to_sheets(sender, lead, is_test)
             leads[sender] = lead
             _save_leads(leads, is_test)
 
@@ -3888,6 +3934,106 @@ async def stats(test: str = "false", admin: str = Query(default="")):
     data = await _compute_lead_stats(is_test=test.lower() == "true")
     data.pop("rows", None)   # keep the JSON aggregate-only (no per-lead PII)
     return data
+
+
+# ── One-time backfill: Airtable leads → Google Sheets ─────────────────────────
+# The keymessage engine (live since ~October) wrote leads to Airtable only, so
+# the Sheet is missing everything from then on. This pushes those rows across.
+# Runs in the background (hundreds of Apps Script POSTs take minutes) with a
+# status snapshot the endpoint can report. Idempotent only by DATE WINDOW — run
+# it once per window, or it will duplicate rows (the Sheet can't be de-duped).
+_sheets_backfill: dict = {
+    "running": False, "done": False, "since": "", "total_records": 0,
+    "sent": 0, "failed": 0, "skipped_before_since": 0, "skipped_test_rows": 0,
+    "started_at": "", "finished_at": "", "errors": [],
+}
+
+
+async def _run_sheets_backfill(since: str, limit: int) -> None:
+    st = _sheets_backfill
+    st.update({"running": True, "done": False, "since": since, "sent": 0,
+               "failed": 0, "skipped_before_since": 0, "skipped_test_rows": 0,
+               "started_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+               "finished_at": "", "errors": []})
+    try:
+        records = await airtable_store.fetch_all_records()
+        st["total_records"] = len(records)
+        for rec in records:
+            if st["sent"] >= limit:
+                break
+            f = rec.get("fields") or {}
+            name    = airtable_store.read_field(f, "full_name")
+            city    = airtable_store.read_field(f, "city")
+            phone   = airtable_store.read_field(f, "phone")
+            status  = airtable_store.read_field(f, "status") or ""
+            topic   = airtable_store.read_field(f, "topic")
+            service = airtable_store.read_field(f, "service")
+            created = rec.get("createdTime") or ""
+
+            if created[:10] < since:            # outside the window → leave for the old rows
+                st["skipped_before_since"] += 1
+                continue
+            if _is_test_row(name, city, phone, status):
+                st["skipped_test_rows"] += 1
+                continue
+
+            svc_values = service if isinstance(service, list) else ([service] if service else [])
+            svc = " | ".join(str(v).strip() for v in svc_values if v and "@" not in str(v))
+            service_field = " | ".join(x for x in [svc, (str(topic).strip() if topic else "")] if x)
+            row = {
+                "full_name":               (str(name).strip() if name else ""),
+                "city":                    (str(city).strip() if city else ""),
+                "service_type":            service_field or (str(topic).strip() if topic else ""),
+                "datetime":                _il_date_display(created) if created else "",
+                "preferred_contact_hours": "",
+                "phone":                   _format_il_phone(str(phone or "")),
+                "notes":                   f"הועבר מ-Airtable · סטטוס: {status}".strip(),
+                "conversation_summary":    (str(topic).strip() if topic else ""),
+            }
+            try:
+                await append_lead(config.GOOGLE_SHEETS_WEBHOOK_URL, row)
+                st["sent"] += 1
+                await asyncio.sleep(0.3)        # gentle pacing for Apps Script
+            except Exception as exc:
+                st["failed"] += 1
+                if len(st["errors"]) < 5:
+                    st["errors"].append(str(exc)[:200])
+    except Exception as exc:
+        if len(st["errors"]) < 5:
+            st["errors"].append(f"fatal: {str(exc)[:200]}")
+    finally:
+        st["running"] = False
+        st["done"] = True
+        st["finished_at"] = datetime.utcnow().isoformat(timespec="seconds") + "Z"
+        logger.info("[BACKFILL:SHEETS] done | sent=%d failed=%d", st["sent"], st["failed"])
+
+
+@app.get("/backfill-sheets-from-airtable", response_class=JSONResponse)
+async def backfill_sheets_from_airtable(
+    admin: str = Query(default=""),
+    since: str = Query(default="2026-10-01"),
+    limit: int = Query(default=1000),
+    status: str = Query(default="false"),
+):
+    """ONE-TIME backfill of Airtable leads (created on/after `since`) into Google
+    Sheets, to fill the gap left when the keymessage engine began writing to
+    Airtable only. Launches a background job and returns immediately.
+      Start:  /backfill-sheets-from-airtable?admin=<secret>&since=2026-10-01
+      Status: /backfill-sheets-from-airtable?admin=<secret>&status=true
+    Run ONCE per date window — re-running duplicates rows in the Sheet."""
+    if (denied := _check_admin(admin)):
+        return denied
+    if status.lower() == "true":
+        return _sheets_backfill
+    if not config.GOOGLE_SHEETS_WEBHOOK_URL:
+        return JSONResponse({"ok": False, "error": "GOOGLE_SHEETS_WEBHOOK_URL not set"}, status_code=400)
+    if not airtable_store.enabled():
+        return JSONResponse({"ok": False, "error": "airtable not configured"}, status_code=400)
+    if _sheets_backfill.get("running"):
+        return {"ok": True, "already_running": True, **_sheets_backfill}
+    asyncio.create_task(_run_sheets_backfill(since, limit))
+    return {"ok": True, "started": True, "since": since,
+            "note": "running in the background — poll with ?status=true"}
 
 
 _REPORT_MONTHS_HE = {
